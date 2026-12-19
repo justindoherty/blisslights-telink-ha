@@ -21,6 +21,7 @@ MESH_ADDRESS = 0x0000
 
 CONF_MESH_NAME = "mesh_name"
 CONF_PASSWORD = "password"
+CONF_MESH_ADDRESS = "mesh_address"
 
 # Built-in projector scenes (app resources int-array 0x7f030000) + DIY slots
 # (EFFECTDIYS = ids 10..19). Scene 0 = off.

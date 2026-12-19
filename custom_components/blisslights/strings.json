@@ -7,7 +7,8 @@
           "address": "Device",
           "name": "Name",
           "mesh_name": "Mesh name",
-          "password": "Password"
+          "password": "Password",
+          "mesh_address": "Mesh address (optional, default 0)"
         }
       },
       "device": {
@@ -16,7 +17,8 @@
           "address": "Address",
           "mesh_name": "Mesh name",
           "password": "Password",
-          "name": "Name"
+          "name": "Name",
+          "mesh_address": "Mesh address (optional, default 0)"
         }
       }
     },

@@ -7,7 +7,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import BlissLightsEntity
+from . import BlissLightsEntity, apply_state_payload
 from .const import DOMAIN
 
 FULL_CONTROL = 0x47
@@ -58,5 +58,12 @@ class BlissRotationSwitch(BlissLightsEntity, SwitchEntity):
                 current.get("breathe", 0),
             ]
         )
-        await self._client.exchange(params, None)
-        await self.coordinator.async_request_refresh()
+        _, state = await self._client.exchange_many(
+            [
+                (params, None),
+                (bytes([0x48]), 0x48),
+            ]
+        )
+        updated = dict(self.coordinator.data or {})
+        apply_state_payload(updated, state)
+        self.coordinator.async_set_updated_data(updated)

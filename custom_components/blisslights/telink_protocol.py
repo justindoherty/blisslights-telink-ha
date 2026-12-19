@@ -110,6 +110,8 @@ def encrypt_packet(key: bytes, iv: bytes, data: bytes) -> bytes:
 
 def decrypt_packet(key: bytes, iv: bytes, data: bytes) -> bytes | None:
     """Notify packet (20 bytes): CTR over ct[7..19], then CBC-MAC verify."""
+    if len(data) < 20:
+        return None
     data = bytearray(data)
     ctr = bytearray(16)
     ctr[1:9] = iv

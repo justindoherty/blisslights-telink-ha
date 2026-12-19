@@ -17,7 +17,8 @@ from .const import (
     DEFAULT_PASSWORD,
     DOMAIN,
     MANUFACTURER_KEY,
-    VENDOR_ID,
+    MESH_ADDRESS,
+    CONF_MESH_ADDRESS,
     CONF_MESH_NAME,
     CONF_PASSWORD,
 )
@@ -56,6 +57,9 @@ class BlissLightsConfigFlow(ConfigFlow, domain=DOMAIN):
                 continue  # mesh name comes from the advert local name
             discovered[address] = name
 
+        if not discovered and user_input is None:
+            return await self.async_step_device()
+
         if user_input is not None:
             address = user_input[CONF_ADDRESS]
             if address not in self._discovered and address not in discovered:
@@ -69,6 +73,9 @@ class BlissLightsConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_MESH_NAME: user_input.get(CONF_MESH_NAME)
                         or discovered.get(address, ""),
                         CONF_PASSWORD: user_input.get(CONF_PASSWORD) or DEFAULT_PASSWORD,
+                        CONF_MESH_ADDRESS: user_input.get(
+                            CONF_MESH_ADDRESS, MESH_ADDRESS
+                        ),
                     }
                 )
 
@@ -80,6 +87,9 @@ class BlissLightsConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_NAME, default=DEFAULT_NAME): str,
                 vol.Optional(CONF_MESH_NAME, description="Mesh name from advert"): str,
                 vol.Optional(CONF_PASSWORD, default=DEFAULT_PASSWORD): str,
+                vol.Optional(CONF_MESH_ADDRESS, default=MESH_ADDRESS): vol.All(
+                    vol.Coerce(int), vol.Range(min=0, max=0xFFFF)
+                ),
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
@@ -87,13 +97,14 @@ class BlissLightsConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_device(self, user_input=None):
         errors: dict[str, str] = {}
         if user_input is not None:
-            address = user_input[CONF_ADDRESS]
+            address = user_input[CONF_ADDRESS].strip()
             await self.async_set_unique_id(address)
             self._abort_if_unique_id_configured()
 
             mesh_name = user_input.get(CONF_MESH_NAME) or self._discovered.get(address, "")
             password = user_input.get(CONF_PASSWORD, DEFAULT_PASSWORD)
             name = user_input.get(CONF_NAME) or DEFAULT_NAME
+            mesh_address = user_input.get(CONF_MESH_ADDRESS, MESH_ADDRESS)
 
             if not mesh_name:
                 errors[CONF_MESH_NAME] = "missing_mesh_name"
@@ -107,16 +118,39 @@ class BlissLightsConfigFlow(ConfigFlow, domain=DOMAIN):
                             CONF_NAME: name,
                             CONF_MESH_NAME: mesh_name,
                             CONF_PASSWORD: password,
+                            CONF_MESH_ADDRESS: mesh_address,
                         },
                     )
                 errors["base"] = error
 
         schema = vol.Schema(
             {
-                vol.Required(CONF_ADDRESS): str,
-                vol.Required(CONF_MESH_NAME, default=user_input.get(CONF_MESH_NAME, "") if user_input else ""): str,
-                vol.Required(CONF_PASSWORD, default=user_input.get(CONF_PASSWORD, DEFAULT_PASSWORD) if user_input else DEFAULT_PASSWORD): str,
-                vol.Optional(CONF_NAME, default=user_input.get(CONF_NAME, DEFAULT_NAME) if user_input else DEFAULT_NAME): str,
+                vol.Required(
+                    CONF_ADDRESS,
+                    default=user_input.get(CONF_ADDRESS, "") if user_input else "",
+                ): str,
+                vol.Required(
+                    CONF_MESH_NAME,
+                    default=user_input.get(CONF_MESH_NAME, "") if user_input else "",
+                ): str,
+                vol.Required(
+                    CONF_PASSWORD,
+                    default=user_input.get(CONF_PASSWORD, DEFAULT_PASSWORD)
+                    if user_input
+                    else DEFAULT_PASSWORD,
+                ): str,
+                vol.Optional(
+                    CONF_NAME,
+                    default=user_input.get(CONF_NAME, DEFAULT_NAME)
+                    if user_input
+                    else DEFAULT_NAME,
+                ): str,
+                vol.Optional(
+                    CONF_MESH_ADDRESS,
+                    default=user_input.get(CONF_MESH_ADDRESS, MESH_ADDRESS)
+                    if user_input
+                    else MESH_ADDRESS,
+                ): vol.All(vol.Coerce(int), vol.Range(min=0, max=0xFFFF)),
             }
         )
         return self.async_show_form(step_id="device", data_schema=schema, errors=errors)
@@ -124,11 +158,12 @@ class BlissLightsConfigFlow(ConfigFlow, domain=DOMAIN):
 
 async def _async_validate(hass, address, mesh_name, password) -> tuple[bool, str | None]:
     """Try a live connect + login so bad credentials never get saved."""
-    from .telink_protocol import key0, login_write, verify_check, PAIR_OP_SUCCESS
-    from .const import CHAR_PAIR, CONNECT_TIMEOUT
+    from . import TelinkAuthError, async_telink_login
+    from .const import CONNECT_TIMEOUT
 
     from bleak import BleakClient, BleakError
     from bleak_retry_connector import establish_connection
+    from homeassistant.helpers.update_coordinator import UpdateFailed
 
     device = bluetooth.async_ble_device_from_address(hass, address)
     if device is None:
@@ -138,27 +173,24 @@ async def _async_validate(hass, address, mesh_name, password) -> tuple[bool, str
             BleakClient, device, address, timeout=CONNECT_TIMEOUT
         )
         try:
-            k0 = key0(mesh_name, password)
-            import os
-
-            rand8 = os.urandom(8)
-            await client.write_gatt_char(CHAR_PAIR, login_write(k0, rand8), response=True)
-            resp = bytes(await client.read_gatt_char(CHAR_PAIR))
-            if len(resp) < 17:
-                _LOGGER.error(
-                    "BlissLights %s: short login response (%d bytes)", address, len(resp)
-                )
-                return False, "cannot_connect"
-            if resp[0] != PAIR_OP_SUCCESS:
-                return False, "invalid_auth"
-            if resp[9:17] != verify_check(k0, resp[1:9]):
-                return False, "invalid_auth"
+            await async_telink_login(client, mesh_name, password)
             return True, None
+        except TelinkAuthError:
+            return False, "invalid_auth"
+        except UpdateFailed as err:
+            _LOGGER.error("BlissLights %s: %s", address, err)
+            return False, "cannot_connect"
         finally:
-            await client.disconnect()
+            try:
+                await client.disconnect()
+            except (BleakError, EOFError, OSError):
+                _LOGGER.debug(
+                    "BlissLights %s: ignoring disconnect error during validation cleanup",
+                    address,
+                )
     except (BleakError, TimeoutError, asyncio.TimeoutError, OSError) as err:
         _LOGGER.error("BlissLights %s: validation connect failed: %s", address, err)
         return False, "cannot_connect"
-    except Exception as err:  # noqa: BLE001 - surface everything to the log
+    except Exception:  # noqa: BLE001 - surface everything to the log
         _LOGGER.exception("BlissLights %s: unexpected validation error", address)
         return False, "cannot_connect"

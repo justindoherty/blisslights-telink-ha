@@ -14,7 +14,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import BlissLightsEntity
+from . import BlissLightsEntity, apply_state_payload
 from .const import DOMAIN
 
 # 0x47 full-control payload: R, G, B, laser, motor, bright, breathe — all raw
@@ -71,6 +71,17 @@ class BlissLight(BlissLightsEntity, LightEntity):
 
     # ------------------------------------------------------------ commands
 
+    async def _send_and_refresh(self, params: bytes) -> None:
+        _, state = await self._client.exchange_many(
+            [
+                (params, None),
+                (bytes([0x48]), 0x48),
+            ]
+        )
+        updated = dict(self.coordinator.data or {})
+        apply_state_payload(updated, state)
+        self.coordinator.async_set_updated_data(updated)
+
     async def _apply_full_control(
         self, r: int | None = None, g: int | None = None, b: int | None = None,
         bright: int | None = None, motor: int | None = None,
@@ -87,15 +98,13 @@ class BlissLight(BlissLightsEntity, LightEntity):
                 self._byte("breathe"),
             ]
         )
-        await self._client.exchange(params, None)
-        await self.coordinator.async_request_refresh()
+        await self._send_and_refresh(params)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         rgb = kwargs.get(ATTR_RGB_COLOR)
         if brightness is None and rgb is None:
-            await self._client.exchange(bytes([POWER, 0x01, 0x01]), None)
-            await self.coordinator.async_request_refresh()
+            await self._send_and_refresh(bytes([POWER, 0x01, 0x01]))
             return
         # Applying 0x47 with cached values both sets the value and turns the
         # projector on.
@@ -107,5 +116,4 @@ class BlissLight(BlissLightsEntity, LightEntity):
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._client.exchange(bytes([POWER, 0x00, 0x01]), None)
-        await self.coordinator.async_request_refresh()
+        await self._send_and_refresh(bytes([POWER, 0x00, 0x01]))

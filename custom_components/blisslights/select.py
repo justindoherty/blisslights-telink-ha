@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import BlissLightsEntity
+from . import BlissLightsEntity, apply_cfg_payload, apply_state_payload
 from .const import DIY_SCENE_ID_END, DIY_SCENE_ID_START, DOMAIN, SCENES
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,9 +56,22 @@ class BlissSceneSelect(BlissLightsEntity, SelectEntity):
         if scene_id is None:
             # tolerate a "Scene N" fallback value read back earlier
             if option.startswith("Scene "):
-                scene_id = int(option.split()[1])
+                try:
+                    scene_id = int(option.split()[1])
+                except (IndexError, ValueError):
+                    _LOGGER.warning("Ignoring invalid scene option: %r", option)
+                    return
             else:
                 return
         # {0x41, sceneId, 0x00} switches the scene (and powers on).
-        await self._client.exchange(bytes([POWER, scene_id & 0xFF, 0x00]), None)
-        await self.coordinator.async_request_refresh()
+        _, state, cfg = await self._client.exchange_many(
+            [
+                (bytes([POWER, scene_id & 0xFF, 0x00]), None),
+                (bytes([0x48]), 0x48),
+                (bytes([0x44, 0xFF]), 0x44),
+            ]
+        )
+        updated = dict(self.coordinator.data or {})
+        apply_state_payload(updated, state)
+        apply_cfg_payload(updated, cfg)
+        self.coordinator.async_set_updated_data(updated)

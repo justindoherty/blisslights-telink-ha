@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections import deque
 from datetime import timedelta
 from typing import Any
 
@@ -27,6 +28,7 @@ from .const import (
     CHAR_COMMAND,
     CHAR_NOTIFY,
     CHAR_PAIR,
+    CONF_MESH_ADDRESS,
     CONF_MESH_NAME,
     CONF_PASSWORD,
     CONNECT_TIMEOUT,
@@ -57,14 +59,69 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [Platform.LIGHT, Platform.SELECT, Platform.SWITCH]
 
 
-class TelinkClient:
-    """Connect-on-demand client: connect -> login -> one exchange -> disconnect."""
+class TelinkAuthError(Exception):
+    """Raised when the Telink 1914 login handshake fails."""
 
-    def __init__(self, hass: HomeAssistant, address: str, mesh_name: str, password: str):
+
+async def async_telink_login(
+    client: BleakClient, mesh_name: str, password: str
+) -> bytes:
+    """Run the 1914 handshake on an open BleakClient and return the session key."""
+    k0 = key0(mesh_name, password)
+    rand8 = os.urandom(8)
+    await client.write_gatt_char(CHAR_PAIR, login_write(k0, rand8), response=True)
+    resp = bytes(await client.read_gatt_char(CHAR_PAIR))
+    if len(resp) < 17:
+        raise UpdateFailed(f"Short login response ({len(resp)} bytes)")
+    op = resp[0]
+    if op != PAIR_OP_SUCCESS:
+        raise TelinkAuthError(
+            f"Login rejected (op=0x{op:02x}) — wrong mesh name/password?"
+        )
+    r2 = resp[1:9]
+    check = resp[9:17]
+    if check != verify_check(k0, r2):
+        raise TelinkAuthError("Login check bytes mismatch")
+    return session_key(k0, rand8, r2)
+
+
+def apply_state_payload(data: dict[str, Any], state: bytes | None) -> None:
+    """Merge a 0x48 LED state response into a coordinator data dict."""
+    if state is not None and len(state) >= 8:
+        (
+            data["r"],
+            data["g"],
+            data["b"],
+            data["laser"],
+            data["motor"],
+            data["bright"],
+            data["breathe"],
+        ) = state[1:8]
+
+
+def apply_cfg_payload(data: dict[str, Any], cfg: bytes | None) -> None:
+    """Merge a 0x44 0xFF config response into a coordinator data dict."""
+    if cfg is not None and len(cfg) >= 10:
+        data["default_scene"] = cfg[6]
+        data["last_scene"] = cfg[7]
+
+
+class TelinkClient:
+    """Connect-on-demand client supporting batched commands per BLE session."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        address: str,
+        mesh_name: str,
+        password: str,
+        mesh_address: int = MESH_ADDRESS,
+    ):
         self.hass = hass
         self.address = address
         self.mesh_name = mesh_name
         self.password = password
+        self.mesh_address = mesh_address
         self._lock = asyncio.Lock()
         self._mac_le = mac_le_from_address(address)
 
@@ -74,66 +131,103 @@ class TelinkClient:
             raise UpdateFailed(f"Device not discoverable: {self.address}")
         return device
 
-    async def _login(self, client: BleakClient) -> bytes:
-        """Run the 1914 handshake, return the session key."""
-        k0 = key0(self.mesh_name, self.password)
-        rand8 = os.urandom(8)
-        await client.write_gatt_char(CHAR_PAIR, login_write(k0, rand8), response=True)
-        resp = bytes(await client.read_gatt_char(CHAR_PAIR))
-        if len(resp) < 17:
-            raise UpdateFailed(f"Short login response ({len(resp)} bytes)")
-        op = resp[0]
-        if op != PAIR_OP_SUCCESS:
-            raise UpdateFailed(f"Login rejected (op=0x{op:02x}) — wrong mesh name/password?")
-        r2 = resp[1:9]
-        check = resp[9:17]
-        if check != verify_check(k0, r2):
-            raise UpdateFailed("Login check bytes mismatch")
-        return session_key(k0, rand8, r2)
+    async def exchange_many(
+        self, commands: list[tuple[bytes, int | None]]
+    ) -> list[bytes | None]:
+        """Connect once, log in, send commands sequentially, then disconnect.
 
-    async def exchange(self, params: bytes, expect: int | None) -> bytes | None:
-        """Connect, login, send one vendor command, return matching notify payload.
-
-        expect = first payload byte of the awaited response (e.g. 0x48).
-        Returns None if no matching response arrives (many cmds are fire-and-forget).
+        Each item is (params, expect), where expect is the first payload byte
+        of the awaited response (e.g. 0x48) or None for fire-and-forget writes.
         """
-        params = bytes(params)
         async with self._lock:
             device = self._device()
-            notifications: list[bytes] = []
+            notifications: deque[bytes] = deque()
+            notify_event = asyncio.Event()
 
             def _on_notify(_char: int, data: bytearray) -> None:
                 notifications.append(bytes(data))
+                notify_event.set()
 
+            results: list[bytes | None] = []
             try:
                 client = await establish_connection(
                     BleakClient, device, self.address, timeout=CONNECT_TIMEOUT
                 )
                 try:
                     await client.start_notify(CHAR_NOTIFY, _on_notify)
-                    sk = await self._login(client)
+                    try:
+                        sk = await async_telink_login(
+                            client, self.mesh_name, self.password
+                        )
+                    except TelinkAuthError as err:
+                        raise UpdateFailed(str(err)) from err
+
                     seq = new_seq()
-                    pkt = build_packet(seq, MESH_ADDRESS, 0xF0, VENDOR_ID, params)
-                    enc = encrypt_packet(sk, cmd_iv(self._mac_le, seq), pkt)
-                    await client.write_gatt_char(CHAR_COMMAND, enc, response=True)
-                    if expect is None:
-                        return None
-                    deadline = asyncio.get_running_loop().time() + RESPONSE_TIMEOUT
-                    while asyncio.get_running_loop().time() < deadline:
-                        while notifications:
-                            raw = notifications.pop(0)
-                            dec = decrypt_packet(sk, notify_iv(self._mac_le, raw), raw)
-                            if dec is None:
+                    for params, expect in commands:
+                        notifications.clear()
+                        notify_event.clear()
+                        seq = (seq + 1) & 0xFFFFFF
+                        pkt = build_packet(
+                            seq, self.mesh_address, 0xF0, VENDOR_ID, bytes(params)
+                        )
+                        enc = encrypt_packet(sk, cmd_iv(self._mac_le, seq), pkt)
+                        await client.write_gatt_char(CHAR_COMMAND, enc, response=True)
+                        if expect is None:
+                            results.append(None)
+                            continue
+                        matched: bytes | None = None
+                        deadline = asyncio.get_running_loop().time() + RESPONSE_TIMEOUT
+                        while True:
+                            while notifications:
+                                raw = notifications.popleft()
+                                if len(raw) < 20:
+                                    continue
+                                dec = decrypt_packet(
+                                    sk, notify_iv(self._mac_le, raw), raw
+                                )
+                                if dec is None:
+                                    continue
+                                payload = strip_notify_prefix(dec[7:])
+                                if payload and payload[0] == expect:
+                                    matched = payload
+                                    break
+                            if matched is not None:
+                                break
+                            remaining = deadline - asyncio.get_running_loop().time()
+                            if remaining <= 0:
+                                break
+                            notify_event.clear()
+                            if notifications:
                                 continue
-                            payload = strip_notify_prefix(dec[7:])
-                            if payload and payload[0] == expect:
-                                return payload
-                        await asyncio.sleep(0.2)
-                    return None
+                            try:
+                                await asyncio.wait_for(
+                                    notify_event.wait(), timeout=remaining
+                                )
+                            except asyncio.TimeoutError:
+                                break
+                        results.append(matched)
+                    return results
                 finally:
-                    await client.disconnect()
-            except (BleakError, TimeoutError, asyncio.TimeoutError) as err:
+                    try:
+                        await client.stop_notify(CHAR_NOTIFY)
+                    except (BleakError, EOFError, OSError):
+                        _LOGGER.debug(
+                            "BlissLights %s: ignoring stop_notify error during cleanup",
+                            self.address,
+                        )
+                    try:
+                        await client.disconnect()
+                    except (BleakError, EOFError, OSError):
+                        _LOGGER.debug(
+                            "BlissLights %s: ignoring disconnect error during cleanup",
+                            self.address,
+                        )
+            except (BleakError, TimeoutError, asyncio.TimeoutError, OSError) as err:
                 raise UpdateFailed(f"Bluetooth error: {err}") from err
+
+    async def exchange(self, params: bytes, expect: int | None) -> bytes | None:
+        """Connect, login, send one vendor command, return matching notify payload."""
+        return (await self.exchange_many([(params, expect)]))[0]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -143,28 +237,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.data[CONF_ADDRESS],
         entry.data[CONF_MESH_NAME],
         entry.data[CONF_PASSWORD],
+        entry.data.get(CONF_MESH_ADDRESS, MESH_ADDRESS),
     )
 
     async def _async_update() -> dict[str, Any]:
         data: dict[str, Any] = {}
+        # Batch both read queries into a single BLE connection:
         # {0x48} -> R, G, B, laser, motor, bright, breathe
-        state = await client.exchange(bytes([0x48]), 0x48)
-        if state is not None and len(state) >= 8:
-            (
-                data["r"],
-                data["g"],
-                data["b"],
-                data["laser"],
-                data["motor"],
-                data["bright"],
-                data["breathe"],
-            ) = state[1:8]
         # {0x44, 0xFF} -> [0x44, 0xFF, motor, bright, onTime, offTime,
-        #                    defaultScene, lastScene, loopTime, isLoop]
-        cfg = await client.exchange(bytes([0x44, 0xFF]), 0x44)
-        if cfg is not None and len(cfg) >= 10:
-            data["default_scene"] = cfg[6]
-            data["last_scene"] = cfg[7]
+        #                  defaultScene, lastScene, loopTime, isLoop]
+        state, cfg = await client.exchange_many(
+            [
+                (bytes([0x48]), 0x48),
+                (bytes([0x44, 0xFF]), 0x44),
+            ]
+        )
+        apply_state_payload(data, state)
+        apply_cfg_payload(data, cfg)
         if not data:
             raise UpdateFailed("Device did not answer state queries")
         return data
