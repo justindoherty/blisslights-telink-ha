@@ -107,7 +107,7 @@ def apply_cfg_payload(data: dict[str, Any], cfg: bytes | None) -> None:
 
 
 class TelinkClient:
-    """Connect-on-demand client supporting batched commands per BLE session."""
+    """Persistent BLE client that reuses one connection & session key across calls."""
 
     def __init__(
         self,
@@ -124,6 +124,11 @@ class TelinkClient:
         self.mesh_address = mesh_address
         self._lock = asyncio.Lock()
         self._mac_le = mac_le_from_address(address)
+        self._client: BleakClient | None = None
+        self._session_key: bytes | None = None
+        self._seq = new_seq()
+        self._notifications: deque[bytes] = deque()
+        self._notify_event = asyncio.Event()
 
     def _device(self) -> BLEDevice:
         device = bluetooth.async_ble_device_from_address(self.hass, self.address)
@@ -131,102 +136,158 @@ class TelinkClient:
             raise UpdateFailed(f"Device not discoverable: {self.address}")
         return device
 
+    def _on_notify(self, _char: int, data: bytearray) -> None:
+        self._notifications.append(bytes(data))
+        self._notify_event.set()
+
+    def _on_disconnect(self, _client: BleakClient) -> None:
+        _LOGGER.debug("BlissLights %s: BLE connection dropped", self.address)
+        self._client = None
+        self._session_key = None
+        self._notify_event.set()
+
+    async def _close_locked(self) -> None:
+        client = self._client
+        self._client = None
+        self._session_key = None
+        self._notifications.clear()
+        self._notify_event.clear()
+        if client is None:
+            return
+        try:
+            await client.stop_notify(CHAR_NOTIFY)
+        except (BleakError, EOFError, OSError):
+            _LOGGER.debug(
+                "BlissLights %s: ignoring stop_notify error during cleanup",
+                self.address,
+            )
+        try:
+            await client.disconnect()
+        except (BleakError, EOFError, OSError):
+            _LOGGER.debug(
+                "BlissLights %s: ignoring disconnect error during cleanup",
+                self.address,
+            )
+
+    async def async_disconnect(self) -> None:
+        """Explicitly close the persistent BLE connection (e.g. on unload)."""
+        async with self._lock:
+            await self._close_locked()
+
+    async def _ensure_connected_locked(self) -> tuple[BleakClient, bytes]:
+        if (
+            self._client is not None
+            and self._client.is_connected
+            and self._session_key is not None
+        ):
+            return self._client, self._session_key
+
+        await self._close_locked()
+        device = self._device()
+        client = await establish_connection(
+            BleakClient,
+            device,
+            self.address,
+            disconnected_callback=self._on_disconnect,
+            timeout=CONNECT_TIMEOUT,
+        )
+        self._client = client
+        try:
+            await client.start_notify(CHAR_NOTIFY, self._on_notify)
+            sk = await async_telink_login(client, self.mesh_name, self.password)
+        except TelinkAuthError as err:
+            await self._close_locked()
+            raise UpdateFailed(str(err)) from err
+        except Exception:
+            await self._close_locked()
+            raise
+        self._session_key = sk
+        self._seq = new_seq()
+        return client, sk
+
+    async def _run_batch_locked(
+        self,
+        client: BleakClient,
+        sk: bytes,
+        commands: list[tuple[bytes, int | None]],
+    ) -> list[bytes | None]:
+        results: list[bytes | None] = []
+        for params, expect in commands:
+            self._notifications.clear()
+            self._notify_event.clear()
+            self._seq = (self._seq + 1) & 0xFFFFFF
+            pkt = build_packet(
+                self._seq, self.mesh_address, 0xF0, VENDOR_ID, bytes(params)
+            )
+            enc = encrypt_packet(sk, cmd_iv(self._mac_le, self._seq), pkt)
+            await client.write_gatt_char(CHAR_COMMAND, enc, response=True)
+            if expect is None:
+                results.append(None)
+                continue
+            matched: bytes | None = None
+            deadline = asyncio.get_running_loop().time() + RESPONSE_TIMEOUT
+            while True:
+                while self._notifications:
+                    raw = self._notifications.popleft()
+                    if len(raw) < 20:
+                        continue
+                    dec = decrypt_packet(sk, notify_iv(self._mac_le, raw), raw)
+                    if dec is None:
+                        continue
+                    payload = strip_notify_prefix(dec[7:])
+                    if payload and payload[0] == expect:
+                        matched = payload
+                        break
+                if matched is not None or self._client is None:
+                    break
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                self._notify_event.clear()
+                if self._notifications:
+                    continue
+                try:
+                    await asyncio.wait_for(self._notify_event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+            results.append(matched)
+        return results
+
     async def exchange_many(
         self, commands: list[tuple[bytes, int | None]]
     ) -> list[bytes | None]:
-        """Connect once, log in, send commands sequentially, then disconnect.
+        """Send commands sequentially, reusing the open BLE session when possible.
 
+        If reusing an existing connection fails, reconnects once and retries.
         Each item is (params, expect), where expect is the first payload byte
         of the awaited response (e.g. 0x48) or None for fire-and-forget writes.
         """
         async with self._lock:
-            device = self._device()
-            notifications: deque[bytes] = deque()
-            notify_event = asyncio.Event()
-
-            def _on_notify(_char: int, data: bytearray) -> None:
-                notifications.append(bytes(data))
-                notify_event.set()
-
-            results: list[bytes | None] = []
-            try:
-                client = await establish_connection(
-                    BleakClient, device, self.address, timeout=CONNECT_TIMEOUT
+            for attempt in range(2):
+                reused = (
+                    self._client is not None
+                    and self._client.is_connected
+                    and self._session_key is not None
                 )
                 try:
-                    await client.start_notify(CHAR_NOTIFY, _on_notify)
-                    try:
-                        sk = await async_telink_login(
-                            client, self.mesh_name, self.password
-                        )
-                    except TelinkAuthError as err:
-                        raise UpdateFailed(str(err)) from err
-
-                    seq = new_seq()
-                    for params, expect in commands:
-                        notifications.clear()
-                        notify_event.clear()
-                        seq = (seq + 1) & 0xFFFFFF
-                        pkt = build_packet(
-                            seq, self.mesh_address, 0xF0, VENDOR_ID, bytes(params)
-                        )
-                        enc = encrypt_packet(sk, cmd_iv(self._mac_le, seq), pkt)
-                        await client.write_gatt_char(CHAR_COMMAND, enc, response=True)
-                        if expect is None:
-                            results.append(None)
-                            continue
-                        matched: bytes | None = None
-                        deadline = asyncio.get_running_loop().time() + RESPONSE_TIMEOUT
-                        while True:
-                            while notifications:
-                                raw = notifications.popleft()
-                                if len(raw) < 20:
-                                    continue
-                                dec = decrypt_packet(
-                                    sk, notify_iv(self._mac_le, raw), raw
-                                )
-                                if dec is None:
-                                    continue
-                                payload = strip_notify_prefix(dec[7:])
-                                if payload and payload[0] == expect:
-                                    matched = payload
-                                    break
-                            if matched is not None:
-                                break
-                            remaining = deadline - asyncio.get_running_loop().time()
-                            if remaining <= 0:
-                                break
-                            notify_event.clear()
-                            if notifications:
-                                continue
-                            try:
-                                await asyncio.wait_for(
-                                    notify_event.wait(), timeout=remaining
-                                )
-                            except asyncio.TimeoutError:
-                                break
-                        results.append(matched)
-                    return results
-                finally:
-                    try:
-                        await client.stop_notify(CHAR_NOTIFY)
-                    except (BleakError, EOFError, OSError):
+                    client, sk = await self._ensure_connected_locked()
+                    return await self._run_batch_locked(client, sk, commands)
+                except UpdateFailed:
+                    raise
+                except (BleakError, TimeoutError, asyncio.TimeoutError, OSError, EOFError) as err:
+                    await self._close_locked()
+                    if reused and attempt == 0:
                         _LOGGER.debug(
-                            "BlissLights %s: ignoring stop_notify error during cleanup",
+                            "BlissLights %s: reused connection failed (%s), reconnecting once",
                             self.address,
+                            err,
                         )
-                    try:
-                        await client.disconnect()
-                    except (BleakError, EOFError, OSError):
-                        _LOGGER.debug(
-                            "BlissLights %s: ignoring disconnect error during cleanup",
-                            self.address,
-                        )
-            except (BleakError, TimeoutError, asyncio.TimeoutError, OSError) as err:
-                raise UpdateFailed(f"Bluetooth error: {err}") from err
+                        continue
+                    raise UpdateFailed(f"Bluetooth error: {err}") from err
+        raise UpdateFailed("Bluetooth exchange failed")
 
     async def exchange(self, params: bytes, expect: int | None) -> bytes | None:
-        """Connect, login, send one vendor command, return matching notify payload."""
+        """Send one vendor command and return its matching notify payload."""
         return (await self.exchange_many([(params, expect)]))[0]
 
 
@@ -271,6 +332,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await coordinator.async_config_entry_first_refresh()
     except Exception as err:
+        await client.async_disconnect()
         raise ConfigEntryNotReady(f"Device unreachable at setup: {err}") from err
 
     hass.data[DOMAIN][entry.entry_id] = {
@@ -284,7 +346,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        entry_data = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if entry_data and "client" in entry_data:
+            await entry_data["client"].async_disconnect()
     return unload_ok
 
 
