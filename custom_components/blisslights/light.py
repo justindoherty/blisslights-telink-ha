@@ -85,16 +85,58 @@ class _BlissBaseLight(BlissLightsEntity, LightEntity):
         await self._send_and_refresh(params)
 
 
+def _normalize_rgb(r: int, g: int, b: int) -> tuple[int, int, int]:
+    """Scale an RGB tuple up so its brightest channel is 255."""
+    peak = max(r, g, b)
+    if peak <= 0:
+        return (255, 255, 255)
+    scale = 255.0 / peak
+    return (
+        min(255, round(r * scale)),
+        min(255, round(g * scale)),
+        min(255, round(b * scale)),
+    )
+
+
+def _scale_rgb(rgb: tuple[int, int, int], brightness: int) -> tuple[int, int, int]:
+    """Scale a normalized RGB color by a 0-255 brightness value."""
+    peak = max(rgb)
+    if peak <= 0 or brightness <= 0:
+        return (0, 0, 0)
+    scale = brightness / peak
+    return (
+        max(0, min(255, round(rgb[0] * scale))),
+        max(0, min(255, round(rgb[1] * scale))),
+        max(0, min(255, round(rgb[2] * scale))),
+    )
+
+
 class BlissLight(_BlissBaseLight):
-    """Sky Lite projector: on/off, brightness, RGB (raw byte values)."""
+    """Sky Lite projector: on/off, RGB-scaled brightness, and RGB color."""
 
     _attr_color_mode = ColorMode.RGB
     _attr_supported_color_modes = {ColorMode.RGB}
 
     def __init__(self, coordinator, entry, client):
         super().__init__(coordinator, entry, client, kind="light")
+        self._base_rgb: tuple[int, int, int] | None = None
 
     # ------------------------------------------------------------ state
+
+    def _raw_rgb(self) -> tuple[int, int, int]:
+        return (self._byte("r"), self._byte("g"), self._byte("b"))
+
+    def _resolved_base_rgb(self) -> tuple[int, int, int] | None:
+        raw = self._raw_rgb()
+        peak = max(raw)
+        if peak == 0:
+            return self._base_rgb
+        if self._base_rgb is not None:
+            expected = _scale_rgb(self._base_rgb, peak)
+            if all(abs(a - b) <= 1 for a, b in zip(raw, expected)):
+                return self._base_rgb
+        self._base_rgb = _normalize_rgb(*raw)
+        return self._base_rgb
 
     @property
     def is_on(self) -> bool:
@@ -105,15 +147,15 @@ class BlissLight(_BlissBaseLight):
 
     @property
     def brightness(self) -> int | None:
-        if "bright" not in self.coordinator.data:
+        if "r" not in self.coordinator.data:
             return None
-        return self._byte("bright")
+        return max(self._raw_rgb())
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
         if "r" not in self.coordinator.data:
             return None
-        return (self._byte("r"), self._byte("g"), self._byte("b"))
+        return self._resolved_base_rgb()
 
     # ------------------------------------------------------------ commands
 
@@ -123,14 +165,21 @@ class BlissLight(_BlissBaseLight):
         if brightness is None and rgb is None:
             await self._send_and_refresh(bytes([POWER, 0x01, 0x01]))
             return
-        # Applying 0x47 with cached values both sets the value and turns the
-        # projector on.
-        await self._apply_full_control(
-            r=rgb[0] if rgb else None,
-            g=rgb[1] if rgb else None,
-            b=rgb[2] if rgb else None,
-            bright=brightness,
+
+        current_peak = max(self._raw_rgb())
+        if rgb is not None:
+            base_rgb = _normalize_rgb(int(rgb[0]), int(rgb[1]), int(rgb[2]))
+            self._base_rgb = base_rgb
+        else:
+            base_rgb = self._resolved_base_rgb() or (255, 255, 255)
+
+        target_brightness = (
+            max(0, min(255, int(brightness)))
+            if brightness is not None
+            else (current_peak if current_peak > 0 else 255)
         )
+        r, g, b = _scale_rgb(base_rgb, target_brightness)
+        await self._apply_full_control(r=r, g=g, b=b, bright=target_brightness)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._send_and_refresh(bytes([POWER, 0x00, 0x01]))
