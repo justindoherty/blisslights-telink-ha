@@ -11,6 +11,7 @@ from . import BlissLightsEntity, apply_state_payload
 from .const import DOMAIN
 
 FULL_CONTROL = 0x47
+POWER = 0x41
 
 
 async def async_setup_entry(
@@ -19,7 +20,47 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     data = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([BlissRotationSwitch(data["coordinator"], entry, data["client"])])
+    async_add_entities(
+        [
+            BlissRotationSwitch(data["coordinator"], entry, data["client"]),
+            BlissPowerSwitch(data["coordinator"], entry, data["client"]),
+        ]
+    )
+
+
+class BlissPowerSwitch(BlissLightsEntity, SwitchEntity):
+    """Master hardware power switch ({0x41, onOff, 0x01})."""
+
+    def __init__(self, coordinator, entry, client):
+        super().__init__(coordinator, entry, kind="power", name_suffix="Power")
+        self._client = client
+
+    @property
+    def is_on(self) -> bool:
+        data = self.coordinator.data
+        return bool(
+            data.get("r", 0)
+            or data.get("g", 0)
+            or data.get("b", 0)
+            or data.get("laser", 0)
+        )
+
+    async def _set_power(self, on: bool) -> None:
+        _, state = await self._client.exchange_many(
+            [
+                (bytes([POWER, 0x01 if on else 0x00, 0x01]), None),
+                (bytes([0x48]), 0x48),
+            ]
+        )
+        updated = dict(self.coordinator.data or {})
+        apply_state_payload(updated, state)
+        self.coordinator.async_set_updated_data(updated)
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self._set_power(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self._set_power(False)
 
 
 class BlissRotationSwitch(BlissLightsEntity, SwitchEntity):

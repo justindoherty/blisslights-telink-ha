@@ -120,6 +120,7 @@ class BlissLight(_BlissBaseLight):
     def __init__(self, coordinator, entry, client):
         super().__init__(coordinator, entry, client, kind="light")
         self._base_rgb: tuple[int, int, int] | None = None
+        self._last_brightness = 255
 
     # ------------------------------------------------------------ state
 
@@ -131,6 +132,7 @@ class BlissLight(_BlissBaseLight):
         peak = max(raw)
         if peak == 0:
             return self._base_rgb
+        self._last_brightness = peak
         if self._base_rgb is not None:
             expected = _scale_rgb(self._base_rgb, peak)
             if all(abs(a - b) <= 1 for a, b in zip(raw, expected)):
@@ -140,10 +142,7 @@ class BlissLight(_BlissBaseLight):
 
     @property
     def is_on(self) -> bool:
-        # Off-state readback not live-verified; nonzero light channels = on.
-        return bool(
-            self._byte("r") or self._byte("g") or self._byte("b") or self._byte("laser")
-        )
+        return bool(self._byte("r") or self._byte("g") or self._byte("b"))
 
     @property
     def brightness(self) -> int | None:
@@ -162,10 +161,6 @@ class BlissLight(_BlissBaseLight):
     async def async_turn_on(self, **kwargs: Any) -> None:
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         rgb = kwargs.get(ATTR_RGB_COLOR)
-        if brightness is None and rgb is None:
-            await self._send_and_refresh(bytes([POWER, 0x01, 0x01]))
-            return
-
         current_peak = max(self._raw_rgb())
         if rgb is not None:
             base_rgb = _normalize_rgb(int(rgb[0]), int(rgb[1]), int(rgb[2]))
@@ -173,16 +168,24 @@ class BlissLight(_BlissBaseLight):
         else:
             base_rgb = self._resolved_base_rgb() or (255, 255, 255)
 
-        target_brightness = (
-            max(0, min(255, int(brightness)))
-            if brightness is not None
-            else (current_peak if current_peak > 0 else 255)
-        )
+        if brightness is not None:
+            target_brightness = max(0, min(255, int(brightness)))
+        elif current_peak > 0:
+            target_brightness = current_peak
+        else:
+            target_brightness = self._last_brightness or 255
+
+        if target_brightness > 0:
+            self._last_brightness = target_brightness
         r, g, b = _scale_rgb(base_rgb, target_brightness)
         await self._apply_full_control(r=r, g=g, b=b, bright=target_brightness)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._send_and_refresh(bytes([POWER, 0x00, 0x01]))
+        current_peak = max(self._raw_rgb())
+        if current_peak > 0:
+            self._resolved_base_rgb()
+            self._last_brightness = current_peak
+        await self._apply_full_control(r=0, g=0, b=0)
 
 
 class BlissLaserLight(_BlissBaseLight):
