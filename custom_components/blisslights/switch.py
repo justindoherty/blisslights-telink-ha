@@ -22,8 +22,8 @@ async def async_setup_entry(
     data = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
         [
-            BlissRotationSwitch(data["coordinator"], entry, data["client"]),
             BlissPowerSwitch(data["coordinator"], entry, data["client"]),
+            BlissRotationSwitch(data["coordinator"], entry, data["client"]),
         ]
     )
 

@@ -118,7 +118,7 @@ class BlissLight(_BlissBaseLight):
     _attr_supported_color_modes = {ColorMode.RGB}
 
     def __init__(self, coordinator, entry, client):
-        super().__init__(coordinator, entry, client, kind="light")
+        super().__init__(coordinator, entry, client, kind="light", name_suffix="Nebula")
         self._base_rgb: tuple[int, int, int] | None = None
         self._last_brightness = 255
 
